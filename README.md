@@ -2,12 +2,61 @@
 
 A patcher for the *EverQuest Online Adventures: Frontiers* PS2 ISO. It modifies an unmodified retail ISO so DNAS authentication is bypassed and the iLinkID check is zeroed out, allowing the game to decrypt its content using the same key path it would have used at install time on a console that originally had a zeroed iLinkID.
 
-## What this patcher does
+It also supports running **modified content**: a menu lets you patch the main game ELF so it loads plain, decrypted `.AUT` modules straight from the memory card (skipping the signature checks and the DNAS decryption), and convert the memory card's encrypted `.ENC` modules into those `.AUT` files — optionally rewriting the patch-server DNS address so the client talks to your own server. Double-click the patcher (no file needed) to get the menu.
+
+## Simple Quick Start
+
+If you just want to play EQOA Frontiers in PCSX2 and don't care about the technical details, here's the short version:
+
+1. **Get the patcher.** Download the version for your computer from the [Releases page](https://github.com/devin103/EQOA-Frontiers-ISO-Patch/releases):
+   - Windows → `eqoa-frontiers-iso-patch-windows-x86_64.exe`
+   - macOS (Apple Silicon) → `eqoa-frontiers-iso-patch-macos-arm64`
+   - Linux → `eqoa-frontiers-iso-patch-linux-x86_64`
+
+2. **Make copies of your EQOA Frontiers ISO and your PS2 memory card.** The patcher modifies files **in place** — there's no undo. Always work on copies and keep your clean originals somewhere safe. **Put the memory-card copy (`.ps2`) in the same folder as the patcher** — the tool auto-detects a single `.ps2` sitting next to it (or in the folder you launch it from) for the memory-card operations (option `4` and the DNS/NewsURL edits). If the card isn't alongside the patcher, you'll have to drag it on or type its full path when prompted.
+
+3. **Start the patcher.** Either **double-click** it (a console window opens with a menu), or **drag your ISO/memory-card copy onto it** (same menu, with that file pre-selected). The patcher modifies files **in place**, so always work on copies.
+
+4. **Pick operations from the menu.** Type the numbers you want (e.g. `1 3 4`) or `A` for all:
+   - `1` iLinkID fix · `2` DNAS2 bypass · `3` SLUS load-`.AUT` + signature bypass · `4` memory card `.ENC`→`.AUT` (with an optional DNS override).
+   - For just playing retail content, options `1`+`2` are the classic combo. For running your own server / modded content, add `3` and `4`.
+   - If you see a SHA-256 warning about the ISO not matching the expected hash, that's usually fine — different rippers produce different hashes. Press `y` to continue if you know your ISO works.
+   - If it aborts with an "ELF checksum mismatch," it's not the right game build and the patcher can't safely modify it. Stop and verify your ISO.
+
+5. **Wait for it to finish.** When you see `[+] Done.` and "Press any key to exit...", press a key to close the window. Your ISO is now patched.
+
+6. **Move the patched ISO to your PCSX2 games folder.** Wherever you keep your PS2 ISOs/DVDs for PCSX2 to find them. Verify the file's "Modified" date is **today** — that confirms the patcher actually wrote to it.
+
+7. **In PCSX2, before launching:**
+   - Make sure the **patched ISO** is the one PCSX2 has selected to boot — not your old unpatched copy.
+   - **Disable any DNAS-related cheats** you may have enabled previously (or just disable all cheats on this game). They'll fight the patches we just applied.
+   - **Rescan your game library:** *Settings → Rescan All Games*. PCSX2 caches game info by file hash, and your patched ISO has a new hash — rescanning makes sure PCSX2 picks up the new file.
+
+8. **Play EQOA!** 🎉
+
+If anything goes wrong along the way, scroll down to [Troubleshooting](#troubleshooting) for the most common errors.
+
+---
+
+## What this patcher does (technical detail)
 
 Given an unmodified EQOA Frontiers ISO, it can produce a modified ISO with one or both of these patches applied:
 
 - **DNAS bypass** — replaces the relevant DNAS2 stub functions in `UTIL.REL` so they return success without contacting the (long-defunct) Sony auth servers.
 - **iLinkID fix** — patches the `CDVDMAN.IRX` byte-store inside `DNAS255.IMG` so the runtime iLinkID returned to the game is always zero. This matches the iLinkID that the game's encrypted payload was originally protected against, allowing decryption to succeed.
+- **SLUS load-`.AUT` + signature bypass** (menu option 3) — patches 13 bytes of the main game ELF (`SLUS_207.44`) so it (a) forces the four DNAS signature/MAC return-checks to succeed, (b) reads `%s.AUT` instead of `%s.ENC` from the memory card, and (c) feeds the decompressor from the pristine input buffer instead of the DNAS-decrypted one — i.e. inflates the plain `.AUT` directly, skipping decryption. ExtractData still runs on a throwaway copy, harmlessly. This patch changes the ELF, so its post-patch XOR checksums are added to the accepted set and re-runs stay idempotent.
+- **Memory card `.ENC` → `.AUT`** (menu option 4) — **decrypts each module's `.ENC` directly off the card** (standalone RC6 reimplementation, ~1-2s each) and writes it back as plain, pre-decompressed `.AUT` (each carrying an 8-byte pad the loader skips), recomputing the PS2 ECC so the card is valid in PCSX2 and on real hardware. Optionally rewrites the patch-server DNS inside `SETUP` to point at your own server. Works on any card with the SLUS_207.44 client modules.
+  - **Login host (`station.wad`)** — option 4 also prompts for a `host:port` to write into `stationLiveHosts.txt` inside `station.wad` (the login/world server, default port `9735`). It re-flows the `WADF` archive's four `.pak` blocks and fixes the directory offsets/sizes; the per-pak checksums are preserved (the client doesn't recompute them). Accepts a hostname **or** an IP, and works even on an already-converted (`.AUT`) card since `station.wad` isn't encrypted. Leave the prompt blank to skip.
+
+> **Pairing:** options 3 and 4 go together — the SLUS patch makes the client expect plain `.AUT` on the card, and option 4 is what puts them there. Use both (or `A`) for modded-content / private-server setups.
+
+### Content keys — bring your own (no keys shipped)
+
+This tool ships **no decryption keys and no game content** — only algorithms. The keys needed to decrypt the card modules (option 4) are **derived on first run from your own game's `UTIL.REL`** (inside your ISO), then cached in `keysets.cache.json` next to the tool so you never redo it.
+
+On launch, if no keys are cached yet, the tool explains this and asks once before proceeding. Derivation runs the game's real DNAS key-setup code in a bundled, dependency-free pure-Python PS2 interpreter (`eqoa_emu_byok.py` + `pydes_min.py`), using the trust public keys found in *your* `UTIL.REL`. It needs your ISO (for `UTIL.REL`) and the `.ENC` modules (read from your card, or from the ISO). The tool estimates how long it will take on your machine (it's CPU-bound, ~1-2 min per module, run in parallel across cores). After that first run everything is instant and fully offline.
+
+Only options that touch card content (option 4) need the keys; the ISO-only options (1/2/3) don't. `keysets.cache.json` is machine-local and git-ignored — don't commit it.
 
 Before patching, the script verifies:
 
@@ -229,6 +278,8 @@ If the ELF checksum check fails, the script aborts without modification.
 |---|---|---|
 | `WARNING: ISO SHA-256 does not match...` | Your ISO is repackaged, ripped differently, or genuinely modified | This is a **warning, not an abort**. If you know the ISO works in PCSX2 unpatched, you can answer `y` to continue. The ELF checksum check that follows is the real safety gate. **Always have a backup before continuing past this warning.** |
 | `Game ELF checksum mismatch` | Main game ELF differs from the expected build | This **does** abort. The script's offsets only fit one specific build; patching a different one would corrupt the file. No safe override exists |
+| PCSX2 doesn't detect the patched ISO as different | PCSX2 caches game info | Settings → Rescan All Games. Also confirm the patched ISO's modified date is "today" so you know the patcher actually wrote to it. |
+| Game still tries to do DNAS auth in PCSX2 | Cheats overriding the patches | Disable all cheats on EQOA Frontiers in PCSX2's per-game settings |
 | `cannot be opened because the developer cannot be verified` (macOS) | Gatekeeper quarantine | Run `xattr -d com.apple.quarantine ./binary-name` |
 | `Permission denied` (Linux/macOS) | Forgot `chmod +x` | `chmod +x ./binary-name` |
 | `'python' is not recognized` (Windows) | Python not on PATH | Reinstall Python with "Add to PATH" checked, or use the precompiled .exe |
@@ -252,4 +303,4 @@ This tool is intended for preserving access to legally-owned copies of EQOA Fron
 
 ## License
 
-[Add license info here — MIT, GPL, etc.]
+MIT License

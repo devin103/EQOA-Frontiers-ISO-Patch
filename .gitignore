@@ -1,0 +1,9 @@
+
+# BYOK: locally-derived content keys — never commit (would defeat "no keys in repo")
+keysets.cache.json
+eqoa_byok_*/
+*.ks.json
+__pycache__/
+
+# Visual Studio local cache (per-machine, auto-generated)
+.vs/

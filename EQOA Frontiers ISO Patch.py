@@ -58,8 +58,19 @@ Usage:
 import struct
 import sys
 import os
+import re
 import array
 import hashlib
+import json
+import time
+# Force-bundle stdlib used by the bundled engine (eqoa_emu_byok.py / pydes_min.py).
+# PyInstaller can't see these from a data file, so import them here too.
+import zlib          # noqa: F401
+import collections   # noqa: F401
+import importlib.util  # noqa: F401
+import runpy         # noqa: F401
+import math          # noqa: F401
+import tempfile      # noqa: F401
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  ISO SHA-256 integrity check
@@ -128,6 +139,14 @@ EXPECTED_ELF_CHECKSUM = 0xEEEE1FCC
 # automatic — no second value needed.
 ACCEPTED_ELF_CHECKSUMS = {
     EXPECTED_ELF_CHECKSUM: 'unmodified game build',
+    # The SLUS .AUT-loader patch (option 3) DOES modify the main ELF, so after
+    # it runs the XOR checksum changes. Accept the known post-patch values so
+    # re-runs (e.g. to also apply iLinkID/DNAS) don't trip this gate.
+    0x765033E5: 'SLUS .AUT-loader + sig-bypass patched (pre-malloc-bound)',
+    0xFFD2CC15: 'SLUS .AUT-loader + sig-bypass patched (+declen-safety, pre-malloc-bound)',
+    # With the 0x29B0 malloc-bound word (prevents the real-PS2 black screen):
+    0x765233C2: 'SLUS .AUT-loader + sig-bypass + malloc-bound patched',
+    0xFFD0CC32: 'SLUS .AUT-loader + sig-bypass + malloc-bound patched (+declen-safety)',
 }
 
 
@@ -602,6 +621,642 @@ def patch_util_rel(f, file_base, label='UTIL.REL'):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+#  Bundled-resource helper (works as .py and as a PyInstaller .exe)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def resource_path(*parts):
+    """Resolve a path to a bundled data file. Under PyInstaller the data lives
+    in sys._MEIPASS; otherwise it's beside this script."""
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, *parts)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  SLUS main-ELF patch:  load plain .AUT from the memory card + bypass the
+#  DNAS signature/MAC checks + skip decryption (inflate the plain content).
+#  Offsets verified against the SLUS_207.44 build (ELF XOR 0xEEEE1FCC).
+# ─────────────────────────────────────────────────────────────────────────────
+#
+#  A) sig/MAC bypass — force each DNAS return-check to 'success':
+#       0x2760 PersonalizeDataLength  0601000c -> 0401000c
+#       0x27f4 PersonalizeData        0441000d -> 0401000d
+#       0x2910 ExtractDataLength      1200001e -> 1000001e
+#       0x29dc ExtractData            0601001f -> 0401001f
+#  B) load .AUT from card: "...%s.ENC" -> "...%s.AUT"
+#  C) skip-decrypt — inflate from the pristine input buffer (s3 = input+8)
+#     instead of the decrypted scratch buffer; ExtractData still runs and
+#     corrupts the throwaway buffer, harmlessly:
+#       0x2a64 lw v1,0(s1)    8e230000 -> 8e630000   (lw v1,0(s3))
+#       0x2a7c lw a1,8(sp)    8fa50008 -> 02402821   (move a1,s2 ; s2=len-8)
+#       0x2a84 addiu a0,s1,4  26240004 -> 26640004   (addiu a0,s3,4)
+#  Requires each .AUT on the card to carry an 8-byte pad (the loader does
+#  input+8). The card writer below adds it.
+
+# 0x29b0 movz a1,s2,v0 -> move a1,s2 (daddu a1,s2,zero): bound the scratch
+#   malloc to the module size (s2 = moduleSize-8) instead of max(junk,size-8).
+#   On a plain .AUT the bypassed DNAS ExtractDataLength leaves a garbage
+#   "decrypted size" in [sp+8] (e.g. 0x7FFFFFEB); unbounded, malloc returns a
+#   buffer past the top of 32MB EE RAM and the follow-on memcpy writes into
+#   unmapped space -> TLB miss on PCSX2, bus-error BLACK SCREEN on real PS2.
+SLUS_PATCH_WORDS = [
+    (0x2760, 0x0601000C, 0x0401000C), (0x27F4, 0x0441000D, 0x0401000D),
+    (0x2910, 0x1200001E, 0x1000001E), (0x29DC, 0x0601001F, 0x0401001F),
+    (0x2A64, 0x8E230000, 0x8E630000), (0x2A7C, 0x8FA50008, 0x02402821),
+    (0x2A84, 0x26240004, 0x26640004), (0x29B0, 0x0242280A, 0x0240282D),
+]
+SLUS_PATH_OLD = b'mc0:/BASLUS-20744EQONLINE/%s.ENC'
+SLUS_PATH_NEW = b'mc0:/BASLUS-20744EQONLINE/%s.AUT'
+# Optional Fallback-1: force declen = len-8 via a dead delay-slot instr, so the
+# ignored scratch buffer stays bounded even if ExtractDataLength returns junk.
+SLUS_DECLEN_SAFETY = (0x299C, 0x2630FFF8, 0xAFB20008)   # addiu s0,s1,-8 -> sw s2,8(sp)
+
+
+def patch_slus_in_iso(f, elf_offset, elf_size, declen_safety=False,
+                      label='SLUS (main ELF)'):
+    """Apply the .AUT-loader + sig-bypass + skip-decrypt patches to the main
+    ELF embedded at elf_offset. Verifies every original byte first; refuses
+    (no write) on any mismatch."""
+    f.seek(elf_offset)
+    data = bytearray(f.read(elf_size))
+    print(f"\n[*] {label} .AUT-loader + sig-bypass patch")
+    print(f"    ELF at ISO offset 0x{elf_offset:08X}  ({elf_size:,} bytes)")
+
+    words = list(SLUS_PATCH_WORDS)
+    if declen_safety:
+        words.append(SLUS_DECLEN_SAFETY)
+
+    # verify-or-detect-already-patched for every word before writing anything
+    to_write = []
+    for off, old, new in words:
+        cur = struct.unpack_from('<I', data, off)[0]
+        if cur == new:
+            continue
+        if cur != old:
+            print(f"[!] @0x{off:05X}: have {cur:08X}, expected {old:08X}.")
+            print(f"[!] Not the expected SLUS build — aborting without modification.")
+            return 1
+        to_write.append((off, new))
+
+    # path string (idempotent: present-as-ENC -> rewrite; already-AUT -> skip)
+    pos = data.find(SLUS_PATH_OLD)
+    path_fix = None
+    if pos >= 0:
+        path_fix = pos
+    elif data.find(SLUS_PATH_NEW) < 0:
+        print(f"[!] Memory-card path string not found — aborting without modification.")
+        return 1
+
+    if not to_write and path_fix is None:
+        print(f"    [*] Already patched — no changes made.")
+        return 0
+
+    for off, new in to_write:
+        struct.pack_into('<I', data, off, new)
+    if path_fix is not None:
+        data[path_fix:path_fix + len(SLUS_PATH_NEW)] = SLUS_PATH_NEW
+
+    # write back only the changed bytes
+    for off, new in to_write:
+        f.seek(elf_offset + off)
+        f.write(struct.pack('<I', new))
+    if path_fix is not None:
+        f.seek(elf_offset + path_fix)
+        f.write(SLUS_PATH_NEW)
+
+    for off, new in to_write:
+        print(f"    [+] 0x{off:05X} -> {new:08X}")
+    if path_fix is not None:
+        print(f"    [+] mc0 path .ENC -> .AUT @0x{path_fix:X}")
+    if declen_safety:
+        print(f"    [+] Fallback-1 declen-safety included")
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  PS2 memory-card (.ps2 ECC image) reader/writer  +  .ENC -> .AUT conversion
+#  ECC = mymc column+line Hamming (validated 99.99% against a real card).
+# ─────────────────────────────────────────────────────────────────────────────
+
+MC_PAGE = 512
+MC_SPARE = 16
+MC_PHYS = MC_PAGE + MC_SPARE
+
+_MC_CPMASKS = [0x55, 0x33, 0x0F, 0x00, 0xAA, 0xCC, 0xF0]
+_MC_PAR = [bin(b).count('1') & 1 for b in range(256)]
+_MC_CPM = [0] * 256
+for _b in range(256):
+    _v = 0
+    for _i, _m in enumerate(_MC_CPMASKS):
+        if _MC_PAR[_b & _m]:
+            _v |= 1 << _i
+    _MC_CPM[_b] = _v
+
+
+def _mc_ecc_sector(sec):
+    cp = 0x77; lp0 = 0x7F; lp1 = 0x7F
+    for i, b in enumerate(sec):
+        cp ^= _MC_CPM[b]
+        if _MC_PAR[b]:
+            lp0 ^= (~i) & 0x7F; lp1 ^= i & 0x7F
+    return bytes([cp, lp0 & 0x7F, lp1 & 0x7F])
+
+
+def _mc_page_spare(data512):
+    sp = bytearray(16)
+    for c in range(4):
+        sp[c * 3:c * 3 + 3] = _mc_ecc_sector(data512[c * 128:c * 128 + 128])
+    return bytes(sp)
+
+
+class PS2MC:
+    def __init__(self, path):
+        self.path = path
+        self.raw = bytearray(open(path, 'rb').read())
+        self.npages = len(self.raw) // MC_PHYS
+        self.img = bytearray(b''.join(self.raw[i * MC_PHYS:i * MC_PHYS + MC_PAGE]
+                                      for i in range(self.npages)))
+        self.ppc = struct.unpack_from('<H', self.img, 0x2A)[0]
+        self.alloc = struct.unpack_from('<I', self.img, 0x34)[0]
+        self.root = struct.unpack_from('<I', self.img, 0x3C)[0]
+        self.ifc0 = struct.unpack_from('<I', self.img, 0x50)[0]
+        self.CLUS = MC_PAGE * self.ppc
+        ind = self._clus(self.ifc0)
+        fatclus = [struct.unpack_from('<I', ind, 4 * i)[0] for i in range(self.CLUS // 4)]
+        self.FAT = []
+        for fc in fatclus:
+            if fc in (0, 0xFFFFFFFF):
+                break
+            c = self._clus(fc)
+            self.FAT += [struct.unpack_from('<I', c, 4 * i)[0] for i in range(self.CLUS // 4)]
+        self.fatclus = [fc for fc in fatclus if fc not in (0, 0xFFFFFFFF)]
+
+    def _clus(self, n):
+        return self.img[n * self.CLUS:(n + 1) * self.CLUS]
+
+    def _chain(self, first):
+        out = []; c = first
+        while c != 0xFFFFFFFF and 0 <= c < len(self.FAT):
+            out.append(c); nxt = self.FAT[c]
+            if nxt == 0xFFFFFFFF:
+                break
+            c = nxt & 0x7FFFFFFF
+            if c in out:
+                break
+        return out
+
+    def _dir(self, first):
+        raw = b''.join(self._clus(self.alloc + c) for c in self._chain(first))
+        ents = []
+        for off in range(0, len(raw), 512):
+            mode = struct.unpack_from('<H', raw, off)[0]
+            if mode == 0:
+                continue
+            length = struct.unpack_from('<I', raw, off + 4)[0]
+            clu = struct.unpack_from('<I', raw, off + 0x10)[0]
+            name = raw[off + 0x40:off + 0x60].split(b'\0')[0].decode('latin1', 'replace')
+            ents.append({'name': name, 'mode': mode, 'length': length,
+                         'clu': clu, 'first': first, 'idx': off // 512})
+        return ents
+
+    def find(self, dirname, fname):
+        for e in self._dir(self.root):
+            if e['name'] == dirname:
+                for fl in self._dir(e['clu']):
+                    if fl['name'] == fname:
+                        fl['parent'] = e
+                        return fl
+        return None
+
+    def read(self, ent):
+        data = b''.join(self._clus(self.alloc + c) for c in self._chain(ent['clu']))
+        return data[:ent['length']]
+
+    def _set_page(self, pageno, data512):
+        self.img[pageno * MC_PAGE:(pageno + 1) * MC_PAGE] = data512
+        off = pageno * MC_PHYS
+        self.raw[off:off + MC_PAGE] = data512
+        self.raw[off + MC_PAGE:off + MC_PHYS] = _mc_page_spare(data512)
+
+    def _write_cluster(self, cl, data1024):
+        base = self.alloc + cl
+        for pp in range(self.ppc):
+            self._set_page(base * self.ppc + pp, data1024[pp * MC_PAGE:(pp + 1) * MC_PAGE])
+
+    def _free_cluster_scan(self):
+        return [i for i, v in enumerate(self.FAT) if v == 0x7FFFFFFF]
+
+    def _set_fat(self, cl, val):
+        per = self.CLUS // 4
+        fc = self.fatclus[cl // per]
+        self.FAT[cl] = val
+        cstart = (cl // per) * per
+        buf = bytearray(self.CLUS)
+        for k in range(per):
+            struct.pack_into('<I', buf, k * 4, self.FAT[cstart + k] & 0xFFFFFFFF)
+        for pp in range(self.ppc):
+            self._set_page(fc * self.ppc + pp, bytes(buf[pp * MC_PAGE:(pp + 1) * MC_PAGE]))
+
+    def replace_file(self, dirname, oldname, newname, newdata):
+        ent = self.find(dirname, oldname)
+        if not ent:
+            raise Exception("file not found: %s/%s" % (dirname, oldname))
+        chain = self._chain(ent['clu'])
+        need = (len(newdata) + self.CLUS - 1) // self.CLUS
+        if need > len(chain):
+            frees = self._free_cluster_scan()
+            if len(frees) < need - len(chain):
+                raise Exception("not enough free clusters")
+            extra = frees[:need - len(chain)]
+            prev = chain[-1]
+            for nc in extra:
+                self._set_fat(prev, 0x80000000 | nc); prev = nc
+            self._set_fat(prev, 0xFFFFFFFF)
+            chain = chain + extra
+        pad = newdata + bytes(need * self.CLUS - len(newdata))
+        for i in range(need):
+            self._write_cluster(chain[i], pad[i * self.CLUS:(i + 1) * self.CLUS])
+        if need < len(chain):
+            self._set_fat(chain[need - 1], 0xFFFFFFFF)
+            for c in chain[need:]:
+                self._set_fat(c, 0x7FFFFFFF)
+        pent = ent['parent']
+        draw = bytearray(b''.join(self._clus(self.alloc + c) for c in self._chain(pent['clu'])))
+        off = ent['idx'] * 512
+        struct.pack_into('<I', draw, off + 4, len(newdata))
+        nb = newname.encode('latin1')
+        draw[off + 0x40:off + 0x60] = nb + bytes(32 - len(nb))
+        dchain = self._chain(pent['clu'])
+        for i, c in enumerate(dchain):
+            self._write_cluster(c, bytes(draw[i * self.CLUS:(i + 1) * self.CLUS]))
+
+    def save(self, path=None):
+        open(path or self.path, 'wb').write(self.raw)
+
+
+MC_DIR = 'BASLUS-20744EQONLINE'
+# ───── EQOA content decryptor (standalone, no emulator) ─────
+# .ENC content cipher = RC6-20 double sweep. Per-module keysets (SLUS_207.44 build).
+# Verified byte-exact against all 5 modules. ~1-2s per module.
+_RC6M = 0xffffffff
+def _rotr(x, n):
+    n &= 31
+    return ((x >> n) | (x << (32 - n))) & _RC6M if n else x & _RC6M
+def _rotl(x, n):
+    n &= 31
+    return ((x << n) | (x >> (32 - n))) & _RC6M if n else x & _RC6M
+def _rcf(x):
+    return _rotl((x * (2 * x + 1)) & _RC6M, 5)
+def _rc6_dec(block, S):
+    A, B, C, D = struct.unpack("<4I", block)
+    A = (A - S[42]) & _RC6M; C = (C - S[43]) & _RC6M
+    for i in range(20, 0, -1):
+        A, B, C, D = D, A, B, C
+        u = _rcf(D); t = _rcf(B)
+        C = _rotr((C - S[2 * i + 1]) & _RC6M, t) ^ u
+        A = _rotr((A - S[2 * i]) & _RC6M, u) ^ t
+    B = (B - S[0]) & _RC6M; D = (D - S[1]) & _RC6M
+    return struct.pack("<4I", A, B, C, D)
+
+# -- BYOK key derivation (Path A) --------------------------------------------
+# Content keys are NOT shipped in this repo. On first run they are derived
+# from the user's OWN UTIL.REL (inside their ISO) by executing the real DNAS
+# key-setup code in a bundled pure-Python PS2 EE interpreter (eqoa_emu_byok.py
+# + pydes_min.py), then cached in keysets.cache.json next to this tool.
+import subprocess
+try:
+    import multiprocessing as _mp
+except Exception:
+    _mp = None
+import concurrent.futures as _cf
+
+def _tool_dir():
+    try:
+        return os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        return os.path.dirname(os.path.abspath(sys.argv[0]))
+
+def _is_frozen():
+    return getattr(sys, 'frozen', False)
+
+def _bundle_dir():
+    # where the bundled engine/pydes live (PyInstaller temp when frozen)
+    return getattr(sys, '_MEIPASS', _tool_dir())
+
+def _persist_dir():
+    # where the key cache lives: next to the .exe when frozen, else beside the script
+    return os.path.dirname(os.path.abspath(sys.executable)) if _is_frozen() else _tool_dir()
+
+_BYOK_ENGINE  = os.path.join(_bundle_dir(), 'eqoa_emu_byok.py')
+_BYOK_PYDES   = os.path.join(_bundle_dir(), 'pydes_min.py')
+_KEYSET_CACHE = os.path.join(_persist_dir(), 'keysets.cache.json')
+
+# Calibration: proxy(3M) ~ 0.512 s on the reference machine, where one module
+# takes ~108 s single-threaded. ETA scales linearly with the proxy time.
+_CALIB_PROXY_REF      = 0.512
+_CALIB_PER_MODULE_REF = 108.0
+
+EQOA_KEYSETS = {}   # filled from the cache by _load_keysets()
+
+def _load_keysets():
+    global EQOA_KEYSETS
+    try:
+        with open(_KEYSET_CACHE) as fh:
+            EQOA_KEYSETS = json.load(fh)
+    except Exception:
+        EQOA_KEYSETS = {}
+    return EQOA_KEYSETS
+
+def _keys_present():
+    ks = _load_keysets()
+    return all(m in ks and ks[m].get('S1') and ks[m].get('S2') for m in MC_MODULES)
+
+def _proxy_bench(n=3000000):
+    x = 0; t0 = time.time()
+    for i in range(n):
+        x = (x * 1103515245 + 12345) & 0xffffffff
+        x ^= (x >> 7); x = (x + i) & 0xffffffff
+    return time.time() - t0
+
+def _estimate_eta():
+    """(per_module_s, total_s, ncores) time estimate for this machine."""
+    try:
+        per = _CALIB_PER_MODULE_REF * (_proxy_bench() / _CALIB_PROXY_REF)
+    except Exception:
+        per = _CALIB_PER_MODULE_REF
+    ncores = 1
+    try:
+        if _mp:
+            ncores = max(1, _mp.cpu_count())
+    except Exception:
+        pass
+    n = len(MC_MODULES)
+    waves = -(-n // max(1, min(ncores, n)))
+    return per, per * waves, ncores
+
+def _fmt_eta(sec):
+    m, s = int(sec // 60), int(sec % 60)
+    return ("~%d min %d sec" % (m, s)) if m else ("~%d sec" % s)
+
+def _derive_one(job):
+    util_path, enc_path, module, outp = job
+    env = dict(os.environ, UTILFILE=util_path, ENCFILE=enc_path,
+               MODULE=module, KEYSETOUT=outp, PYDES=_BYOK_PYDES)
+    if _is_frozen():
+        # re-invoke this same .exe in engine mode (no separate python available)
+        cmd = [sys.executable]
+        env['EQOA_BYOK_ENGINE'] = '1'
+    else:
+        cmd = [sys.executable, '-I', _BYOK_ENGINE]
+    try:
+        subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=7200)
+        if os.path.exists(outp):
+            with open(outp) as fh:
+                return module, json.load(fh)
+    except Exception:
+        pass
+    return module, None
+
+def _derive_keysets(util_bytes, enc_map, progress=True):
+    """enc_map: {MODULE: enc_bytes}. Runs the DNAS key-setup per module in
+    parallel subprocesses, caches the result, returns the derived dict."""
+    import tempfile
+    work = tempfile.mkdtemp(prefix='eqoa_byok_')
+    util_path = os.path.join(work, 'UTIL.REL')
+    with open(util_path, 'wb') as fh:
+        fh.write(util_bytes)
+    jobs = []
+    for m, enc in enc_map.items():
+        ep = os.path.join(work, m + '.ENC'); op = os.path.join(work, m + '.ks.json')
+        with open(ep, 'wb') as fh:
+            fh.write(enc)
+        jobs.append((util_path, ep, m, op))
+    nproc = 1
+    try:
+        if _mp:
+            nproc = max(1, min(_mp.cpu_count(), len(jobs)))
+    except Exception:
+        pass
+    results = {}
+    with _cf.ThreadPoolExecutor(max_workers=nproc) as ex:
+        for m, ks in ex.map(_derive_one, jobs):
+            if ks:
+                results[m] = ks
+            if progress:
+                print("    [+] %s key derived" % m if ks else "    [!] %s failed" % m)
+    if results:
+        existing = _load_keysets()
+        existing.update(results)
+        with open(_KEYSET_CACHE, 'w') as fh:
+            json.dump(existing, fh, indent=1)
+        _load_keysets()
+    return results
+
+def _eqoa_decrypt(enc_bytes, module_name):
+    """Decrypt a full .ENC file -> plain [uint32 usize][zlib] module bytes."""
+    name = module_name.upper().replace(".ENC", "").replace(".AUT", "")
+    if name not in EQOA_KEYSETS:
+        raise KeyError("no keyset for module %r" % name)
+    ks = EQOA_KEYSETS[name]
+    def _sched(v):   # cached schedules are 44 hex-strings; accept ints too
+        return [int(x, 16) if isinstance(x, str) else x for x in v]
+    S1 = _sched(ks["S1"]); S2 = _sched(ks["S2"])
+    SH = ks["SH"]; SHIFT = ks["SHIFT"]
+    IV2 = bytes.fromhex(ks["IV2"]); declen = ks["DECLEN"]
+    ct = enc_bytes[8:]
+    s2_end = ((SHIFT + declen + 15) // 16 * 16) + 0x10
+    s1_end = s2_end + SH + 0x10
+    orig = bytearray(ct)
+    need = s1_end + SH + 0x20
+    if len(orig) < need:
+        orig += bytes(need - len(orig))
+    M = bytearray(orig)
+    for w in range(0x580, s1_end, 16):                      # sweep1 (S1), CBC over ct
+        M[w:w + 16] = bytes(a ^ b for a, b in zip(_rc6_dec(bytes(orig[w:w + 16]), S1), bytes(orig[w - 0x10:w])))
+    M1 = bytes(M); prev = IV2
+    for w in range(0, s2_end, 16):                          # sweep2 (S2), CBC over sweep1 out
+        r = w + SH; Cc = bytes(M1[r:r + 16])
+        M[w:w + 16] = bytes(a ^ b for a, b in zip(_rc6_dec(Cc, S2), prev)); prev = Cc
+    return bytes(M[SHIFT:SHIFT + declen])
+
+
+MC_MODULES = ['STATION', 'CLIENT', 'SETUP', 'SUPPORT', 'MCERR']
+
+
+def _edit_setup_url(plain, url):
+    """Rewrite the patch-server host:port inside decrypted SETUP ([usize][zlib]).
+    TLD-agnostic (handles .com/.net/custom and re-editing a previously-set host),
+    and uses the full fixed slot (host + trailing null padding) so the new host
+    can be as long as the original field allows regardless of prior edits."""
+    import zlib, re
+    if not url:
+        return plain
+    body = bytearray(zlib.decompress(plain[4:]))
+    # SETUP holds exactly one HOST:PORT token (the patch server); match it by
+    # structure (IP:port or host.tld:port) so any host, not just patch.*, re-edits.
+    m = (re.search(rb'(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}'
+                   rb'|[A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,}):\d{2,5}', body)
+         or re.search(rb'patch\.[A-Za-z0-9.\-]+', body))         # fallback: patch.HOST
+    if not m:
+        print("    [-] patch-server string not found in SETUP; leaving as-is.")
+        return plain
+    i = m.start()
+    e = i
+    while e < len(body) and body[e] != 0:          # end of the current string
+        e += 1
+    slot = e
+    while slot < len(body) and body[slot] == 0:    # extend through null padding
+        slot += 1
+    avail = (slot - i) - 1                          # keep >=1 null terminator
+    nb = url.encode()
+    if len(nb) > avail:
+        raise Exception("host:port too long for SETUP field (max %d chars)" % avail)
+    body[i:slot] = nb + bytes((slot - i) - len(nb))
+    print("    [+] patch-server -> %s  (was %s)" % (url, m.group().decode()))
+    return struct.pack('<I', len(body)) + zlib.compress(bytes(body), 9)
+
+
+_SW_TARGET  = b'stationdata/servers/stationLiveHosts.txt'
+_SW_OPTIONS = b'stationdata/config/options.cfg'
+# host inside an http:// URL, up to the ':' port or '/' path; well-formed only
+# (requires a real .TLD boundary), so malformed/garbled entries are left untouched
+# and a previously-set host re-edits cleanly.
+_NEWS_HOST_RE = re.compile(rb'(http://)([A-Za-z0-9][A-Za-z0-9.\-]*\.[A-Za-z]{2,})(?=[:/])')
+
+def _sub_news_host(content, patch_host):
+    return _NEWS_HOST_RE.subn(lambda m: m.group(1) + patch_host.encode('ascii'), content)
+
+def _edit_station_wad(wad, hostport=None, patch_host=None):
+    """Rewrite host strings in all 4 .pak blocks of a WADF station.wad:
+      - hostport   : stationLiveHosts.txt login host:port (e.g. 'auth.eqoaemu.com:9735')
+      - patch_host : hostname written into every NewsURL in options.cfg (the patch host)
+    Either/both may be given. Re-flows each block and fixes the directory
+    offset/size; per-pak checksums are preserved (the loader does not recompute
+    or enforce them). Returns the new station.wad bytes."""
+    if wad[:4] != b'WADF':
+        raise Exception("not a WADF archive (station.wad)")
+    if hostport is None and patch_host is None:
+        return wad
+    login_content = (hostport.encode('ascii') + b'\r\n') if hostport else None
+    out = bytearray(wad[:76])          # header + 4-entry directory (csum kept)
+    delta_total = 0
+    news_hits = 0
+    for i in range(4):
+        off    = struct.unpack_from('<L', wad, 0x10 * (i + 1))[0]
+        length = struct.unpack_from('<L', wad, 0x10 * (i + 1) + 4)[0]
+        p = off
+        out += wad[p:p + 256]; p += 256          # 256-byte pak header (not in size)
+        end = off + 256 + length                 # walk the whole block's records
+        block_delta = 0
+        while p < end:                           # (path, content) record pairs
+            sl = struct.unpack_from('>L', wad, p)[0]
+            name = wad[p + 4:p + 4 + sl]
+            out += wad[p:p + 4 + sl]; p += 4 + sl         # path record: verbatim
+            cl = struct.unpack_from('>L', wad, p)[0]
+            content = wad[p + 4:p + 4 + cl]; p += 4 + cl
+            if name == _SW_TARGET and login_content is not None:
+                out += struct.pack('>L', len(login_content)) + login_content
+                block_delta += len(login_content) - cl
+            elif name == _SW_OPTIONS and patch_host is not None:
+                newc, n = _sub_news_host(content, patch_host)
+                news_hits += n
+                out += struct.pack('>L', len(newc)) + newc
+                block_delta += len(newc) - cl
+            else:
+                out += struct.pack('>L', cl) + content    # content record: verbatim
+        struct.pack_into('<L', out, 0x10 * (i + 1),     off + delta_total)
+        struct.pack_into('<L', out, 0x10 * (i + 1) + 4, length + block_delta)
+        delta_total += block_delta
+    if patch_host is not None:
+        print("    [+] station.wad NewsURL host -> %s  (%d entries)" % (patch_host, news_hits))
+    return bytes(out)
+
+
+def patch_memcard(ps2_path, url=None, login_hostport=None):
+    """Memory-card operations, in place with valid ECC:
+      - optionally rewrite the login host:port inside station.wad (plain file,
+        no content keys needed);
+      - decrypt each module's .ENC and write it back as padded .AUT, optionally
+        overriding the patch-server DNS in SETUP (needs content keys)."""
+    print("\n[*] Memory card operations   (%s)" % os.path.basename(ps2_path))
+    if url and ':' not in url:                 # default the patch-server port
+        url = url + ':7000'
+    mc = PS2MC(ps2_path)
+    did = False
+
+    # station.wad edits (unencrypted; work on an already-.AUT card too):
+    #   - login host  from login_hostport
+    #   - NewsURL host in options.cfg from the patch host (url), so the MOTD/news
+    #     fetch points at the patch server instead of patch.everquestonlineadventures.com
+    if login_hostport and ':' not in login_hostport:   # default the login port
+        login_hostport = login_hostport + ':9735'
+    news_host = url.split(':')[0] if url else None      # hostname only; NewsURL keeps :7000
+    if login_hostport or news_host:
+        ent = mc.find(MC_DIR, 'station.wad')
+        if not ent:
+            print("    [-] station.wad not on card; skipping station.wad edits.")
+        else:
+            try:
+                new_wad = _edit_station_wad(mc.read(ent), login_hostport, news_host)
+                mc.replace_file(MC_DIR, 'station.wad', 'station.wad', new_wad)
+                if login_hostport:
+                    print("    [+] station.wad login host -> %s" % login_hostport)
+                print("    [+] station.wad saved  (%d bytes)" % len(new_wad))
+                did = True
+            except Exception as e:
+                print("    [!] station.wad edit failed: %s" % e)
+
+    # .ENC -> .AUT (+ optional SETUP DNS). Content keys required.
+    has_enc = any(mc.find(MC_DIR, m + '.ENC') for m in MC_MODULES)
+    if has_enc:
+        if not _keys_present():
+            print("    [!] Content keys are not set up, so .ENC files can't be")
+            print("        decrypted. Re-run the tool and accept the key-setup")
+            print("        step (needs your ISO for UTIL.REL) to convert them.")
+        else:
+            for mod in MC_MODULES:
+                ent = mc.find(MC_DIR, mod + '.ENC')
+                if not ent:
+                    print("    [-] %s already .AUT / not present; skipping." % mod)
+                    continue
+                try:
+                    plain = _eqoa_decrypt(mc.read(ent), mod)
+                except Exception as e:
+                    print("    [!] %s decrypt failed: %s" % (mod, e)); return 1
+                if mod == 'SETUP':
+                    plain = _edit_setup_url(plain, url)
+                data = b'\x00' * 8 + plain                # loader reads input+8
+                mc.replace_file(MC_DIR, mod + '.ENC', mod + '.AUT', data)
+                print("    [+] %s.AUT  (%d bytes incl 8-byte pad)" % (mod, len(data)))
+                did = True
+
+    # SETUP patch host on an already-converted card: edit SETUP.AUT in place
+    # (only when SETUP wasn't just made from .ENC above, to avoid double work).
+    if url and not mc.find(MC_DIR, 'SETUP.ENC'):
+        sent = mc.find(MC_DIR, 'SETUP.AUT')
+        if not sent:
+            print("    [-] SETUP.AUT not on card; can't set patch host.")
+        else:
+            try:
+                aut = mc.read(sent)
+                new_aut = aut[:8] + _edit_setup_url(aut[8:], url)   # [8 pad][usize][zlib]
+                if new_aut != aut:
+                    mc.replace_file(MC_DIR, 'SETUP.AUT', 'SETUP.AUT', new_aut)
+                    print("    [+] SETUP.AUT patch host -> %s" % url)
+                    did = True
+                else:
+                    print("    [-] SETUP.AUT unchanged (host not found or already set).")
+            except Exception as e:
+                print("    [!] SETUP.AUT edit failed: %s" % e)
+
+    if did:
+        mc.save()
+        print("    [+] card saved in place with valid ECC")
+        return 0
+    print("    [-] nothing to change on the card.")
+    return 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 #  File-type detection
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -952,24 +1607,298 @@ def _wait_for_keypress():
         pass
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+#  Interactive menu  (double-click entry point)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _iso_integrity_ok(path):
+    """Run the SHA-256 (warn) + ELF-XOR (hard) gates on an ISO. Returns True
+    to proceed, False to abort. Accepts post-SLUS-patch ELF checksums."""
+    actual_sha = compute_file_sha256(path)
+    if ACCEPTED_ISO_SHA256S.get(actual_sha) is None:
+        print(f"[!] ISO SHA-256 not the known unmodified hash (ok if ripped/repacked,")
+        print(f"[!] or if you've already patched this ISO once).  actual {actual_sha}")
+        if not _prompt_yes_no("Continue past the SHA-256 warning?", default='yes'):
+            print("[!] Aborting without modification.")
+            return False
+    with open(path, 'rb') as f:
+        elf_name = iso_get_main_elf_name(f)
+        if not elf_name:
+            print("[!] Couldn't read SYSTEM.CNF/BOOT2 — can't identify the game ELF.")
+            return False
+        try:
+            elf_off, elf_size = iso_find_path(f, elf_name)
+        except FileNotFoundError:
+            print(f"[!] BOOT2 names '{elf_name}' but it's missing from the ISO root.")
+            return False
+        actual = xor_checksum_iso_region(f, elf_off, elf_size)
+    label = ACCEPTED_ELF_CHECKSUMS.get(actual)
+    if label is None:
+        print(f"[!] Game ELF checksum 0x{actual:08X} is not a known {elf_name} build.")
+        print(f"[!] These patches are build-specific — aborting without modification.")
+        return False
+    print(f"[*] Game ELF /{elf_name}: 0x{actual:08X}  ✓ ({label})")
+    return True
+
+
+def _autofind(exts):
+    """Find candidate files with the given extensions in the launch dir and
+    the tool's own dir."""
+    import glob
+    dirs = [os.getcwd(),
+            getattr(sys, '_MEIPASS', None),
+            os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, 'frozen', False)
+                                            else __file__))]
+    seen = []
+    for d in dirs:
+        if not d:
+            continue
+        for ext in exts:
+            for p in glob.glob(os.path.join(d, '*' + ext)):
+                if p not in seen and '.bak' not in os.path.basename(p):
+                    seen.append(p)
+    return seen
+
+
+def _ask_path(kind, exts, hint=None):
+    """Resolve a file path: use hint, else auto-find (confirm if one), else ask."""
+    if hint and os.path.isfile(hint):
+        return hint
+    cands = _autofind(exts)
+    if len(cands) == 1:
+        if _prompt_yes_no(f"Use {kind}: {os.path.basename(cands[0])}?", default='yes'):
+            return cands[0]
+    elif len(cands) > 1:
+        print(f"Multiple {kind} files found:")
+        for i, c in enumerate(cands, 1):
+            print(f"   {i}) {os.path.basename(c)}")
+    try:
+        p = input(f"Path to {kind}{' (blank=cancel)' if True else ''}: ").strip().strip('"')
+    except (EOFError, KeyboardInterrupt):
+        return None
+    return p if p and os.path.isfile(p) else None
+
+
+def _read_iso_file(iso_path, basename):
+    """Return the bytes of the first file named `basename` in the ISO, or None."""
+    try:
+        with open(iso_path, 'rb') as f:
+            m = iso_walk_for_basename(f, basename)
+            if not m:
+                return None
+            off, size = m[0][1], m[0][2]
+            f.seek(off)
+            return f.read(size)
+    except Exception:
+        return None
+
+
+def _ensure_keys_at_boot(iso_hint=None, card_hint=None):
+    """Make sure content-decryption keys exist before the menu. Keys are
+    derived once from the user's own UTIL.REL (never shipped) and cached."""
+    if _keys_present():
+        return True
+    print("\n" + "-" * 64)
+    print("  Content-decryption keys are not set up on this machine yet.")
+    print("-" * 64)
+    print("  They're required for option 4 (memory-card .ENC -> .AUT).")
+    print("  The ISO options (1/2/3) do NOT need them.")
+    print("  Nothing is bundled: the keys are derived from YOUR game's")
+    print("  UTIL.REL by running the real DNAS key-setup code locally.")
+    per, total, ncores = _estimate_eta()
+    print("  Estimated time on this machine (%d core(s)): %s"
+          % (ncores, _fmt_eta(total)))
+    print("  (%s per module; varies with CPU speed and age.)" % _fmt_eta(per))
+    if not _prompt_yes_no("  Derive the keys now?", default='yes'):
+        print("[*] Skipping. Option 4 stays unavailable until keys are derived.")
+        return False
+
+    iso = _ask_path('ISO/disc image (for UTIL.REL)', ['.iso', '.bin'], iso_hint)
+    if not iso:
+        print("[!] An ISO is required to read UTIL.REL. Key setup cancelled.")
+        return False
+    util_bytes = _read_iso_file(iso, 'UTIL.REL')
+    if not util_bytes:
+        print("[!] UTIL.REL was not found inside that ISO. Key setup cancelled.")
+        return False
+
+    enc_map = {}
+    card = _ask_path('memory card (.ps2) holding the .ENC modules',
+                     ['.ps2'], card_hint)
+    if card:
+        try:
+            mc = PS2MC(card)
+            for m in MC_MODULES:
+                ent = mc.find(MC_DIR, m + '.ENC')
+                if ent:
+                    enc_map[m] = mc.read(ent)
+        except Exception as e:
+            print("[!] Could not read .ENC from the card: %s" % e)
+    for m in MC_MODULES:                       # fall back to .ENC inside the ISO
+        if m in enc_map:
+            continue
+        b = _read_iso_file(iso, m + '.ENC')
+        if b:
+            enc_map[m] = b
+    if not enc_map:
+        print("[!] No .ENC modules found on the card or in the ISO.")
+        return False
+
+    print("\n[*] Deriving keys for %d module(s) - running the real DNAS"
+          % len(enc_map))
+    print("    key-setup; please wait (%s). You only do this once." % _fmt_eta(total))
+    _derive_keysets(util_bytes, enc_map)
+    if _keys_present():
+        print("[+] All keys derived and cached to keysets.cache.json.")
+        return True
+    print("[!] Key derivation incomplete; option 4 may not work for all modules.")
+    return bool(_load_keysets())
+
+
+def run_menu(iso_hint=None, card_hint=None):
+    print("=" * 64)
+    print("  EQOA Frontiers patch tool")
+    print("=" * 64)
+    _ensure_keys_at_boot(iso_hint, card_hint)
+
+    ran = False
+    last_rc = 0
+    while True:
+        print("\nPick the operations to run (e.g. '1 3 4', or 'A' for all):")
+        print("  1) iLinkID fix                 (DNAS255.IMG in the ISO)")
+        print("  2) DNAS2 bypass                (UTIL.REL in the ISO)")
+        print("  3) SLUS: load .AUT + sig bypass (main ELF in the ISO)")
+        print("  4) Memory card .ENC -> .AUT    (+ optional DNS override)")
+        print("  A) All of the above  (recommended)")
+        print("  q) Quit")
+        try:
+            sel = input("> ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return last_rc if ran else 1
+        if sel in ('q', 'quit'):
+            print("Bye.")
+            return last_rc
+        if sel == '':
+            continue
+        chosen = set('1234') if sel in ('a', 'all') else set(c for c in sel if c in '1234')
+        if not chosen:
+            print("No valid options selected.")
+            continue
+
+        do_iso = bool(chosen & {'1', '2', '3'})
+        overall = 0
+
+        # ── ISO operations ──
+        if do_iso:
+            iso = _ask_path('ISO/disc image', ['.iso', '.bin'], iso_hint)
+            if not iso:
+                print("[!] No ISO provided; skipping ISO operations.")
+            else:
+                print(f"\n[*] ISO: {iso}")
+                if not _iso_integrity_ok(iso):
+                    overall = 1
+                else:
+                    declen = False
+                    if '3' in chosen:
+                        # WARNING: declen-safety overwrites the stock memcpy-length
+                        # calc at file 0x299C (addiu s0,s1,-8). Because the base .AUT
+                        # patch forces the 0x2910 branch unconditional, s0 is then left
+                        # holding the DNAS call's return value instead of (size-8) ->
+                        # garbage copy length -> overrun past 0x2000000 -> client freeze
+                        # (observed on SUPPORT.AUT). Leave OFF. Only enable for a build
+                        # you have specifically verified needs it.
+                        declen = _prompt_yes_no(
+                            "   include declen-safety in the SLUS patch? "
+                            "(NOT recommended: can freeze the client on large modules "
+                            "like SUPPORT -- leave off unless you know you need it)",
+                            default='no')
+                    if _prompt_yes_no("   back up the ISO first? (large copy)", default='no'):
+                        import shutil
+                        shutil.copy(iso, iso + '.bak')
+                        print(f"   backed up -> {os.path.basename(iso)}.bak")
+                    with open(iso, 'r+b') as f:
+                        if '1' in chosen:
+                            if patch_iso(f, iso, mode='ilink') != 0:
+                                overall = 1
+                        if '2' in chosen:
+                            if patch_iso(f, iso, mode='dnas') != 0:
+                                overall = 1
+                        if '3' in chosen:
+                            elf_name = iso_get_main_elf_name(f)
+                            elf_off, elf_size = iso_find_path(f, elf_name)
+                            if patch_slus_in_iso(f, elf_off, elf_size,
+                                                 declen_safety=declen,
+                                                 label=f'/{elf_name}') != 0:
+                                overall = 1
+
+        # ── Memory-card operation ──
+        if '4' in chosen:
+            card = _ask_path('memory card (.ps2)', ['.ps2'], card_hint)
+            if not card:
+                print("[!] No memory card provided; skipping card operation.")
+            else:
+                try:
+                    url = input("   patch-server host:port for SETUP "
+                                "(blank = leave as-is): ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    url = ''
+                try:
+                    login = input("   login host:port for station.wad, e.g. "
+                                  "patch.eqoaemu.com:9735 (blank = skip): ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    login = ''
+                import shutil
+                shutil.copy(card, card + '.bak')
+                print(f"   backed up card -> {os.path.basename(card)}.bak")
+                try:
+                    if patch_memcard(card, url=url or None,
+                                     login_hostport=login or None) != 0:
+                        overall = 1
+                except Exception as e:
+                    print(f"[!] Memory-card patch failed: {e}")
+                    overall = 1
+
+        ran = True
+        last_rc = overall
+        print("\n[+] Done." if overall == 0 else "\n[!] Finished with errors.")
+        print("\nReturning to the menu. Choose another option or 'q' to quit.")
+
+
 if __name__ == '__main__':
+    # Engine mode: when frozen, the key-derivation subprocess re-invokes this
+    # same .exe with EQOA_BYOK_ENGINE=1 and runs the bundled interpreter.
+    if os.environ.get('EQOA_BYOK_ENGINE') == '1':
+        import runpy
+        try:
+            runpy.run_path(_BYOK_ENGINE, run_name='__main__')
+        finally:
+            sys.exit(0)
+
     rc = 1
     try:
-        if len(sys.argv) != 2:
-            print(f"Usage: python3 {os.path.basename(sys.argv[0])} "
-                  f"<DNAS255.IMG | game.iso | UTIL.REL>")
-            # Usage errors don't need a keypress prompt -- the user just
-            # mistyped the command and will see the usage line fine.
-            sys.exit(1)
-        rc = main(sys.argv[1])
-        if rc == 0:
-            print(f"\n[+] Done.")
+        # Backward-compatible quick path: a single file dragged onto the tool.
+        #   raw DNAS255.IMG / UTIL.REL  -> patch directly
+        #   .iso/.bin or .ps2           -> open the menu pre-filled with it
+        iso_hint = card_hint = None
+        if len(sys.argv) == 2 and os.path.isfile(sys.argv[1]):
+            p = sys.argv[1]
+            ext = os.path.splitext(p)[1].lower()
+            if ext == '.ps2':
+                card_hint = p
+                rc = run_menu(card_hint=card_hint)
+            elif ext in ('.iso', '.bin'):
+                iso_hint = p
+                rc = run_menu(iso_hint=iso_hint)
+            else:
+                rc = main(p)          # raw IMG/REL
+                if rc == 0:
+                    print(f"\n[+] Done.")
+        else:
+            rc = run_menu()
     except KeyboardInterrupt:
         print("\n[!] Interrupted by user.")
         rc = 130
     except Exception as e:
-        # Catch any unexpected exception so the keypress prompt still
-        # fires and the user sees what blew up before the window closes.
         import traceback
         print(f"\n[!] Unexpected error: {e}")
         traceback.print_exc()
